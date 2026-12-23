@@ -6,8 +6,7 @@ La parte más interesante es la compra: dos personas no pueden quedarse con el m
 
 **Estado:** en desarrollo. No hay pasarela de pago y el envío de correos está simulado: el worker procesa cada compra, pero solo escribe un registro en el log.
 
-- Cliente web: [repositorio](https://github.com/DavidAlarcon1803/portafolio) y [demo](https://portafolio-blond-five-68.vercel.app/). Usa la autenticación y la gestión de usuarios.
-- Infraestructura: Railway (API), Neon (PostgreSQL) y CloudAMQP (RabbitMQ).
+El cliente web está en el repositorio [portafolio](https://github.com/DavidAlarcon1803/portafolio) y usa la autenticación y la gestión de usuarios.
 
 ## Arquitectura
 
