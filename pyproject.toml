@@ -1,0 +1,47 @@
+[project]
+name = "eventscale-api"
+version = "0.1.0"
+description = "API de venta de entradas con FastAPI, PostgreSQL y RabbitMQ"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "aio-pika>=10.2",
+    "alembic>=1.20",
+    "asyncpg>=0.32",
+    "bcrypt>=5.1",
+    "email-validator>=2.4",
+    "fastapi>=0.168",
+    "pydantic-settings>=2.16",
+    "pyjwt>=2.15",
+    "python-multipart>=0.0.37",
+    "sqlalchemy[asyncio]>=2.1",
+    "uvicorn[standard]>=0.58",
+]
+
+[dependency-groups]
+dev = [
+    "aiosqlite>=0.22",
+    "httpx>=0.29",
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+    "ruff>=0.17",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/conftest.py" = ["E402"]

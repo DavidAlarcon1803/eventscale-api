@@ -1,37 +1,50 @@
 import asyncio
 import json
-import os
+import logging
+
 import aio_pika
+from aio_pika.abc import AbstractIncomingMessage
 
-RABBITMQ_URL = os.getenv("RABBITMQ_URL")
+from src.config import settings
+from src.rabbitmq_client import FAILED_QUEUE, declare_queue
+from src.services.confirmation_service import send_confirmation
 
-async def process_message(message: aio_pika.IncomingMessage):
-    async with message.process():
-        body = json.loads(message.body)
-        print(f" [x] Recibido tarea: {body['type']} para {body['email']}")
-        
-        # Simular procesamiento pesado (generar PDF, enviar email)
-        await asyncio.sleep(2) 
-        
-        print(f" [v] Correo enviado a {body['email']} - Ticket {body['ticket_id']}")
+logger = logging.getLogger(__name__)
 
-async def main():
-    # Conexión resiliente (básica)
-    connection = await aio_pika.connect_robust(RABBITMQ_URL)
-    
+MAX_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 2
+
+
+async def handle_message(message: AbstractIncomingMessage) -> None:
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            await send_confirmation(json.loads(message.body)["confirmation_id"])
+        except Exception:
+            logger.exception("Intento %s de %s fallido", attempt, MAX_ATTEMPTS)
+            if attempt < MAX_ATTEMPTS:
+                await asyncio.sleep(RETRY_DELAY_SECONDS * attempt)
+        else:
+            await message.ack()
+            return
+
+    logger.error("Mensaje enviado a %s", FAILED_QUEUE)
+    await message.reject(requeue=False)
+
+
+async def main() -> None:
+    if not settings.rabbitmq_url:
+        raise RuntimeError("El worker necesita RABBITMQ_URL")
+
+    connection = await aio_pika.connect_robust(settings.rabbitmq_url)
     async with connection:
         channel = await connection.channel()
-        
-        # Declarar la cola (debe coincidir con el productor)
-        queue = await channel.declare_queue("eventscale_queue", durable=True)
-        
-        print(" [*] Worker esperando mensajes...")
-        
-        # Consumir mensajes
-        await queue.consume(process_message)
-        
-        # Mantener el script corriendo
+        await channel.set_qos(prefetch_count=10)
+        queue = await declare_queue(channel)
+        await queue.consume(handle_message)
+        logger.info("Worker a la espera de mensajes")
         await asyncio.Future()
 
+
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     asyncio.run(main())

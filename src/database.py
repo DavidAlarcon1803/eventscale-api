@@ -1,47 +1,44 @@
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from datetime import UTC
+
+from sqlalchemy import DateTime
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
-import os
+from sqlalchemy.types import TypeDecorator
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+from src.config import settings
 
-if not DATABASE_URL:
-    raise ValueError("DATABASE_URL no está configurada")
+connect_args = {"ssl": "require"} if "neon.tech" in settings.database_url else {}
 
-# Configuración SSL para Neon
-connect_args = {}
-if "neon.tech" in DATABASE_URL:
-    connect_args = {"ssl": "require"}
-
-# 1. Crear el motor asíncrono
+# Neon cierra las conexiones inactivas: hay que comprobarlas antes de usarlas y renovarlas.
 engine = create_async_engine(
-    DATABASE_URL,
-    echo=True,
-    future=True,
+    settings.database_url,
     connect_args=connect_args,
-    # --- AGREGA ESTAS DOS LÍNEAS NUEVAS ---
-    pool_pre_ping=True,   # Verifica la conexión antes de usarla (Vital para Neon)
-    pool_recycle=300      # Recicla conexiones cada 5 minutos para evitar timeouts
+    echo=settings.sql_echo,
+    hide_parameters=True,
+    pool_pre_ping=True,
+    pool_recycle=300,
 )
 
-# 2. Configurar la fábrica de sesiones
-AsyncSessionLocal = async_sessionmaker(
-    bind=engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autoflush=False
-)
+AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
 
-# 3. Clase Base
+
 class Base(DeclarativeBase):
     pass
 
-# 4. Dependencia
+
+class UTCDateTime(TypeDecorator):
+    """Fecha con zona horaria sobre una columna sin zona, guardada siempre en UTC."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return value.astimezone(UTC).replace(tzinfo=None) if value else None
+
+    def process_result_value(self, value, dialect):
+        return value.replace(tzinfo=UTC) if value else None
+
+
 async def get_db():
     async with AsyncSessionLocal() as session:
-        try:
-            yield session
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
+        yield session

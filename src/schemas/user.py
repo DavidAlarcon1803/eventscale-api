@@ -1,40 +1,49 @@
-from pydantic import BaseModel, EmailStr, Field
-from typing import Optional
 from datetime import datetime
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field
+
 from src.models.user import UserRole
+from src.security import BCRYPT_MAX_BYTES
 
-# Base común
-class UserBase(BaseModel):
-    email: EmailStr
-    full_name: Optional[str] = None
-    phone_number: Optional[str] = None
 
-# Registro
-class UserCreate(UserBase):
-    password: str = Field(..., min_length=8, description="Mínimo 8 caracteres")
+def _fits_in_bcrypt(password: str) -> str:
+    if len(password.encode()) > BCRYPT_MAX_BYTES:
+        raise ValueError(f"La contraseña no puede superar {BCRYPT_MAX_BYTES} bytes")
+    return password
 
-# Actualizar perfil propio
+
+NewPassword = Annotated[str, Field(min_length=8), AfterValidator(_fits_in_bcrypt)]
+
+
 class UserUpdateProfile(BaseModel):
-    full_name: Optional[str] = None
-    phone_number: Optional[str] = None
+    full_name: str | None = Field(default=None, max_length=120)
+    phone_number: str | None = Field(default=None, max_length=30)
 
-# Cambio de contraseña
+
+class UserCreate(UserUpdateProfile):
+    email: EmailStr
+    password: NewPassword
+
+
 class UserChangePassword(BaseModel):
     old_password: str
-    new_password: str = Field(..., min_length=8)
+    new_password: NewPassword
 
-# Actualización Admin
+
 class UserAdminUpdate(BaseModel):
-    role: Optional[UserRole] = None
-    is_active: Optional[bool] = None
+    role: UserRole | None = None
+    is_active: bool | None = None
 
-# Respuesta (Salida)
-class UserResponse(UserBase):
+
+class UserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
+    email: str
+    full_name: str | None
+    phone_number: str | None
     is_active: bool
     role: UserRole
     created_at: datetime
     updated_at: datetime
-
-    class Config:
-        from_attributes = True

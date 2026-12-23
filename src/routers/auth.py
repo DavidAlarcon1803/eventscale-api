@@ -1,98 +1,72 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 
-from src.database import get_db
-from src.models.user import User
-from src.schemas.user import UserCreate # Importamos del schema centralizado
+from src.dependencies import CurrentUser, DbSession, unauthorized
+from src.models import User
+from src.rate_limit import RateLimiter
+from src.schemas.auth import RefreshTokenRequest, Token
+from src.schemas.user import UserCreate
 from src.security import (
-    verify_password, 
-    create_access_token, 
-    create_refresh_token, 
-    get_password_hash,
-    verify_refresh_token,
-    get_token_hash,
-    get_current_user
+    create_access_token,
+    decode_token,
+    hash_password,
+    start_session,
+    verify_password,
 )
 
 router = APIRouter()
 
-class Token(BaseModel):
-    access_token: str
-    refresh_token: str
-    token_type: str = "bearer"
+login_limiter = RateLimiter(max_requests=10, window_seconds=60)
+register_limiter = RateLimiter(max_requests=5, window_seconds=60)
 
-class RefreshTokenRequest(BaseModel):
-    refresh_token: str
 
-@router.post("/register", status_code=status.HTTP_201_CREATED)
-async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
-    # Validar existencia
-    result = await db.execute(select(User).where(User.email == user_in.email))
-    if result.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="Email ya registrado")
-    
-    # Crear usuario
-    new_user = User(
-        email=user_in.email, 
-        hashed_password=get_password_hash(user_in.password),
-        full_name=user_in.full_name,
-        phone_number=user_in.phone_number
-    )
-    db.add(new_user)
-    await db.commit()
+@router.post(
+    "/register",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(register_limiter)],
+)
+async def register(user_in: UserCreate, db: DbSession):
+    hashed_password = await hash_password(user_in.password)
+    db.add(User(**user_in.model_dump(exclude={"password"}), hashed_password=hashed_password))
+    try:
+        await db.commit()
+    except IntegrityError:
+        raise HTTPException(status_code=400, detail="Email ya registrado") from None
     return {"msg": "Usuario creado exitosamente"}
 
-@router.post("/token", response_model=Token)
-async def login(form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(User).where(User.email == form_data.username))
-    user = result.scalar_one_or_none()
-    
-    if not user or not verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Usuario o contraseña incorrectos",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    
-    access_token = create_access_token(data={"sub": user.email})
-    refresh_token = create_refresh_token(data={"sub": user.email})
-    
-    user.active_token_hash = get_token_hash(access_token)
-    await db.commit()
-    
-    return {
-        "access_token": access_token, 
-        "refresh_token": refresh_token, 
-        "token_type": "bearer"
-    }
 
-@router.post("/refresh", response_model=Token)
-async def refresh_access_token(request: RefreshTokenRequest, db: AsyncSession = Depends(get_db)):
-    email = verify_refresh_token(request.refresh_token)
-    
-    result = await db.execute(select(User).where(User.email == email))
-    user = result.scalar_one_or_none()
-    
-    if not user or not user.is_active:
-        raise HTTPException(status_code=401, detail="Usuario no disponible")
+@router.post("/token", dependencies=[Depends(login_limiter)])
+async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], db: DbSession) -> Token:
+    user = await db.scalar(select(User).where(User.email == form.username))
+    if user is None or not await verify_password(form.password, user.hashed_password):
+        raise unauthorized("Usuario o contraseña incorrectos")
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Usuario inactivo")
 
-    new_access_token = create_access_token(data={"sub": user.email})
-    
-    user.active_token_hash = get_token_hash(new_access_token)
+    tokens = start_session(user)
     await db.commit()
-    
-    return {
-        "access_token": new_access_token,
-        "refresh_token": request.refresh_token, 
-        "token_type": "bearer"
-    }
+    return tokens
+
+
+@router.post("/refresh")
+async def refresh_session(body: RefreshTokenRequest, db: DbSession) -> Token:
+    invalid_token = unauthorized("Refresh token expirado o inválido")
+    payload = decode_token(body.refresh_token, "refresh")
+    if payload is None:
+        raise invalid_token
+
+    user = await db.scalar(select(User).where(User.email == payload["sub"]))
+    if user is None or not user.is_active or user.active_session_id != payload["sid"]:
+        raise invalid_token
+    return Token(access_token=create_access_token(user), refresh_token=body.refresh_token)
+
 
 @router.post("/logout")
-async def logout(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Invalida la sesión actual en el servidor."""
-    current_user.active_token_hash = None
+async def logout(current_user: CurrentUser, db: DbSession):
+    current_user.active_session_id = None
     await db.commit()
     return {"msg": "Sesión cerrada. Token invalidado."}

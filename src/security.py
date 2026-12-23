@@ -1,107 +1,64 @@
-from datetime import datetime, timedelta
-from typing import Optional
-import os
-import hashlib
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
-from jose import JWTError, jwt
-from passlib.context import CryptContext
-from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+import bcrypt
+import jwt
+from fastapi.concurrency import run_in_threadpool
 
-from src.database import get_db
-from src.models.user import User, UserRole
+from src.config import settings
+from src.models.user import User
+from src.schemas.auth import Token
 
-# --- CONFIGURACIÓN ---
-SECRET_KEY = os.getenv("SECRET_KEY", "supersecretkey123")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
-REFRESH_TOKEN_EXPIRE_DAYS = 7
+ACCESS_TOKEN_LIFETIME = timedelta(minutes=30)
+REFRESH_TOKEN_LIFETIME = timedelta(days=7)
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
+# bcrypt solo tiene en cuenta los primeros 72 bytes y rechaza entradas más largas.
+BCRYPT_MAX_BYTES = 72
 
-# --- UTILIDADES ---
-def verify_password(plain_password, hashed_password):
-    return pwd_context.verify(plain_password, hashed_password)
 
-def get_password_hash(password):
-    return pwd_context.hash(password)
+# bcrypt es lento a propósito: en el event loop detendría el resto de peticiones.
+async def hash_password(password: str) -> str:
+    hashed = await run_in_threadpool(bcrypt.hashpw, password.encode(), bcrypt.gensalt())
+    return hashed.decode()
 
-def get_token_hash(token: str) -> str:
-    """Genera un hash SHA256 del token para compararlo con la BD."""
-    return hashlib.sha256(token.encode()).hexdigest()
 
-# --- GENERACIÓN DE TOKENS ---
-def create_access_token(data: dict):
-    to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire, "type": "access"})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+async def verify_password(password: str, hashed_password: str) -> bool:
+    candidate = password.encode()[:BCRYPT_MAX_BYTES]
+    return await run_in_threadpool(bcrypt.checkpw, candidate, hashed_password.encode())
 
-def create_refresh_token(data: dict):
-    to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-    to_encode.update({"exp": expire, "type": "refresh"})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
-# --- VALIDACIONES ---
-def verify_refresh_token(token: str):
-    """Valida formato del refresh token."""
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        if payload.get("type") != "refresh":
-            raise HTTPException(status_code=401, detail="Token inválido (Se esperaba Refresh)")
-        return payload.get("sub")
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Refresh Token expirado o inválido")
+def _create_token(user: User, token_type: str, lifetime: timedelta) -> str:
+    payload = {
+        "sub": user.email,
+        "sid": user.active_session_id,
+        "type": token_type,
+        "exp": datetime.now(UTC) + lifetime,
+    }
+    return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
 
-async def get_current_user(token: str = Depends(oauth2_scheme), db: AsyncSession = Depends(get_db)):
-    """
-    Valida Access Token y verifica Single Session.
-    """
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Credenciales inválidas o sesión expirada",
-        headers={"WWW-Authenticate": "Bearer"},
+
+def create_access_token(user: User) -> str:
+    return _create_token(user, "access", ACCESS_TOKEN_LIFETIME)
+
+
+def start_session(user: User) -> Token:
+    """Abre una sesión nueva, lo que invalida los tokens de la anterior."""
+    user.active_session_id = uuid4().hex
+    return Token(
+        access_token=create_access_token(user),
+        refresh_token=_create_token(user, "refresh", REFRESH_TOKEN_LIFETIME),
     )
-    
-    # 1. Validar firma y expiración del JWT
+
+
+def decode_token(token: str, token_type: str) -> dict | None:
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        email: str = payload.get("sub")
-        token_type: str = payload.get("type")
-        
-        if email is None or token_type != "access":
-            raise credentials_exception
-    except JWTError:
-        raise credentials_exception
-        
-    # 2. Buscar usuario
-    result = await db.execute(select(User).where(User.email == email))
-    user = result.scalar_one_or_none()
-    
-    if user is None:
-        raise credentials_exception
-        
-    # 3. VERIFICACIÓN DE SESIÓN ÚNICA
-    incoming_token_hash = get_token_hash(token)
-    if user.active_token_hash != incoming_token_hash:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, 
-            detail="Sesión invalidada. Se ha iniciado sesión en otro dispositivo."
+        payload = jwt.decode(
+            token,
+            settings.secret_key,
+            algorithms=[ALGORITHM],
+            options={"require": ["exp", "sub", "sid"]},
         )
-
-    if not user.is_active:
-        raise HTTPException(status_code=400, detail="Usuario inactivo")
-        
-    return user
-
-async def get_current_admin(current_user: User = Depends(get_current_user)):
-    if current_user.role != UserRole.ADMIN:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No tienes permisos de administrador"
-        )
-    return current_user
+    except jwt.InvalidTokenError:
+        return None
+    return payload if payload.get("type") == token_type else None

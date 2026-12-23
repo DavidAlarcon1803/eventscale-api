@@ -1,27 +1,25 @@
-# Usamos una imagen ligera de Python 3.11 (compatible y estable)
-FROM python:3.11-slim
+FROM python:3.14-slim AS build
 
-# Variables de entorno para evitar archivos .pyc y buffering en logs
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
+COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 
-# Directorio de trabajo dentro del contenedor
 WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev
 
-# Instalar dependencias del sistema necesarias para compilar ciertas libs
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc libpq-dev \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
 
-# Copiar y instalar dependencias de Python
-COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
+FROM python:3.14-slim
 
-# Copiar el código fuente
-COPY . .
+ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
-# El CMD se define en el docker-compose.yml, así que aquí no es necesario,
-# pero podemos dejar uno por defecto.
+RUN useradd --system --no-create-home app
+
+WORKDIR /app
+COPY --from=build /app/.venv .venv
+COPY alembic.ini ./
+COPY migrations migrations
+COPY src src
+
+USER app
+EXPOSE 8000
 CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]

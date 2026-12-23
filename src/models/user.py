@@ -1,11 +1,15 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, Enum as SqEnum
-from sqlalchemy.sql import func
-from src.database import Base
 import enum
 
-class UserRole(str, enum.Enum):
+from sqlalchemy import Boolean, Column, DateTime, Enum, Integer, String
+from sqlalchemy.sql import func
+
+from src.database import Base
+
+
+class UserRole(enum.StrEnum):
     ADMIN = "admin"
     USER = "user"
+
 
 class User(Base):
     __tablename__ = "users"
@@ -13,19 +17,14 @@ class User(Base):
     id = Column(Integer, primary_key=True, index=True)
     email = Column(String, unique=True, index=True, nullable=False)
     hashed_password = Column(String, nullable=False)
-    
-    # --- DATOS DE PERFIL ---
-    full_name = Column(String, nullable=True)
-    phone_number = Column(String, nullable=True)
-    
-    # --- ESTADO ---
+    full_name = Column(String)
+    phone_number = Column(String)
     is_active = Column(Boolean, default=True)
-    role = Column(SqEnum(UserRole), default=UserRole.USER)
-    
-    # --- SEGURIDAD (Single Session) ---
-    # Guarda el hash del único token válido. Si es NULL, no hay sesión.
-    active_token_hash = Column(String, nullable=True)
-    
-    # --- AUDITORÍA ---
+    role = Column(Enum(UserRole), default=UserRole.USER)
+
+    # Los tokens solo valen si llevan este identificador; NULL significa que no hay sesión.
+    # La columna conserva su nombre anterior para no tener que migrarla.
+    active_session_id = Column("active_token_hash", String)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), onupdate=func.now(), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

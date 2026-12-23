@@ -1,0 +1,74 @@
+x-app: &app
+  build: .
+  environment:
+    SECRET_KEY: ${SECRET_KEY:?Define SECRET_KEY en el archivo .env}
+    DATABASE_URL: postgresql+asyncpg://eventscale:eventscale@db:5432/eventscale
+    RABBITMQ_URL: amqp://eventscale:eventscale@rabbitmq:5672/
+    CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+    SQL_ECHO: ${SQL_ECHO:-false}
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: eventscale
+      POSTGRES_PASSWORD: eventscale
+      POSTGRES_DB: eventscale
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eventscale"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: eventscale
+      RABBITMQ_DEFAULT_PASS: eventscale
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  migrate:
+    <<: *app
+    command: alembic upgrade head
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    <<: *app
+    command: python -m src.worker
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

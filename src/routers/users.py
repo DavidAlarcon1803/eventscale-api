@@ -1,93 +1,94 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_
-from typing import List
+from typing import Annotated
 
-from src.database import get_db
-from src.models.user import User
-from src.schemas.user import UserResponse, UserUpdateProfile, UserChangePassword, UserAdminUpdate
-from src.security import get_current_user, get_current_admin, get_password_hash, verify_password
+from fastapi import APIRouter, HTTPException, Query
+from sqlalchemy import or_, select
+
+from src.dependencies import CurrentAdmin, CurrentUser, DbSession, EntityId, Limit, Skip
+from src.models import User
+from src.schemas.auth import PasswordChanged
+from src.schemas.user import (
+    UserAdminUpdate,
+    UserChangePassword,
+    UserResponse,
+    UserUpdateProfile,
+)
+from src.security import hash_password, start_session, verify_password
 
 router = APIRouter()
 
-# --- ÁREA PERSONAL ---
 
 @router.get("/me", response_model=UserResponse)
-async def read_users_me(current_user: User = Depends(get_current_user)):
+async def read_own_profile(current_user: CurrentUser):
     return current_user
 
+
 @router.patch("/me", response_model=UserResponse)
-async def update_own_profile(
-    user_update: UserUpdateProfile,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    if user_update.full_name is not None:
-        current_user.full_name = user_update.full_name
-    if user_update.phone_number is not None:
-        current_user.phone_number = user_update.phone_number
-    
+async def update_own_profile(profile: UserUpdateProfile, current_user: CurrentUser, db: DbSession):
+    for field, value in profile.model_dump(exclude_none=True).items():
+        setattr(current_user, field, value)
+
     await db.commit()
     await db.refresh(current_user)
     return current_user
 
+
 @router.post("/me/change-password")
 async def change_password(
-    password_data: UserChangePassword,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    if not verify_password(password_data.old_password, current_user.hashed_password):
+    passwords: UserChangePassword, current_user: CurrentUser, db: DbSession
+) -> PasswordChanged:
+    """Cambia la contraseña y cierra la sesión anterior. Devuelve tokens nuevos."""
+    if not await verify_password(passwords.old_password, current_user.hashed_password):
         raise HTTPException(status_code=400, detail="Contraseña actual incorrecta")
-    
-    if password_data.old_password == password_data.new_password:
+    if passwords.old_password == passwords.new_password:
         raise HTTPException(status_code=400, detail="La nueva contraseña debe ser diferente")
 
-    current_user.hashed_password = get_password_hash(password_data.new_password)
+    current_user.hashed_password = await hash_password(passwords.new_password)
+    tokens = start_session(current_user)
     await db.commit()
-    return {"msg": "Contraseña actualizada exitosamente"}
+    return PasswordChanged(msg="Contraseña actualizada exitosamente", **tokens.model_dump())
 
-# --- ÁREA ADMIN ---
 
-@router.get("/", response_model=List[UserResponse])
+@router.get("/", response_model=list[UserResponse])
 async def list_users(
-    skip: int = 0, 
-    limit: int = 20,
-    search: str | None = Query(None, min_length=3),
-    db: AsyncSession = Depends(get_db),
-    current_admin: User = Depends(get_current_admin)
+    _: CurrentAdmin,
+    db: DbSession,
+    skip: Skip = 0,
+    limit: Limit = 20,
+    search: Annotated[str | None, Query(min_length=3)] = None,
 ):
-    query = select(User)
+    query = select(User).order_by(User.created_at.desc(), User.id.desc())
     if search:
-        search_filter = f"%{search}%"
         query = query.where(
-            or_(User.email.ilike(search_filter), User.full_name.ilike(search_filter))
+            or_(
+                User.email.icontains(search, autoescape=True),
+                User.full_name.icontains(search, autoescape=True),
+            )
         )
-    query = query.offset(skip).limit(limit).order_by(User.created_at.desc())
-    result = await db.execute(query)
-    return result.scalars().all()
+    users = await db.scalars(query.offset(skip).limit(limit))
+    return users.all()
+
 
 @router.patch("/{user_id}/admin-update", response_model=UserResponse)
 async def admin_update_user(
-    user_id: int, 
-    update_data: UserAdminUpdate,
-    db: AsyncSession = Depends(get_db),
-    current_admin: User = Depends(get_current_admin)
+    user_id: EntityId, changes: UserAdminUpdate, current_admin: CurrentAdmin, db: DbSession
 ):
-    result = await db.execute(select(User).where(User.id == user_id))
-    user_to_edit = result.scalar_one_or_none()
-    
-    if not user_to_edit:
+    user = await db.get(User, user_id)
+    if user is None:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
-    
-    if user_to_edit.id == current_admin.id and update_data.role is not None:
-        raise HTTPException(status_code=400, detail="No puedes cambiar tu propio rol")
 
-    if update_data.role:
-        user_to_edit.role = update_data.role
-    if update_data.is_active is not None:
-        user_to_edit.is_active = update_data.is_active
-        
+    if user.id == current_admin.id:
+        if changes.role is not None:
+            raise HTTPException(status_code=400, detail="No puedes cambiar tu propio rol")
+        if changes.is_active is False:
+            raise HTTPException(status_code=400, detail="No puedes desactivar tu propia cuenta")
+
+    if changes.role is not None:
+        user.role = changes.role
+    if changes.is_active is not None:
+        user.is_active = changes.is_active
+        if not changes.is_active:
+            user.active_session_id = None
+
     await db.commit()
-    await db.refresh(user_to_edit)
-    return user_to_edit
+    await db.refresh(user)
+    return user
